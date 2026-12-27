@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harbor Crane</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { background: linear-gradient(#35587a 0%, #c9825f 30%, #f2a65a 50%, #ffd9a0 70%); }
+  canvas { display: block; }
+  h1 {
+    position: fixed; top: 16px; left: 20px; margin: 0;
+    padding: 6px 18px; border-left: 6px solid #F5B700;
+    background: rgba(17,28,39,.85); color: #FFF4E0;
+    font: 700 32px "Barlow Condensed", sans-serif;
+  }
+  #hud { position: fixed; top: 16px; right: 20px; display: flex; gap: 8px; }
+  #hud div, #toast, #card { background: rgba(17,28,39,.88); color: #FFF4E0; }
+  #hud div { padding: 6px 14px; font: 700 26px "Barlow Condensed", sans-serif; }
+  #toast { position: fixed; top: 96px; left: 50%; transform: translateX(-50%); padding: 10px 18px;
+    font: 600 15px Inter, sans-serif; border-bottom: 4px solid #F5B700; text-align: center;
+    opacity: 0; transition: opacity .25s; pointer-events: none; }
+  #toast.show { opacity: 1; }
+  #screen { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(17,28,39,.35); }
+  #screen[hidden] { display: none; }
+  #card { width: min(360px, 84vw); padding: 24px; border-top: 6px solid #F5B700;
+    font: 400 15px/1.5 Inter, sans-serif; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+  #card h2 { margin: 0; font: 700 34px "Barlow Condensed", sans-serif; }
+  #card button { border: 0; padding: 10px 22px; background: #F5B700; color: #111C27; cursor: pointer;
+    font: 700 22px "Barlow Condensed", sans-serif; box-shadow: 0 4px 0 #9a7300; transition: transform .1s; }
+  #card button:hover { transform: translateY(-2px); }
+  #card button:active { transform: translateY(3px); box-shadow: 0 1px 0 #9a7300; }
+  @media (max-width: 640px) { #hud { top: 72px; left: 20px; right: auto; } #toast { top: 130px; width: 80vw; } }
+  #meter { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); width: min(280px, 60vw);
+    padding: 8px 14px 12px; background: rgba(17,28,39,.88); color: #FFF4E0; font: 600 13px Inter, sans-serif; }
+  #meter p { display: flex; justify-content: space-between; margin: 0 0 6px; }
+  #track { height: 10px; background: #2b3a49; }
+  #fill { height: 100%; width: 0; }
+  #mute { position: fixed; right: 16px; bottom: 18px; padding: 8px 12px; border: 0; cursor: pointer;
+    background: rgba(17,28,39,.88); color: #FFF4E0; font: 600 13px Inter, sans-serif; }
+  #mute:hover { background: #14405C; }
+  @media (max-width: 640px) { #mute { bottom: 90px; } }
+</style>
+</head>
+<body>
+<h1>Harbor Crane</h1>
+<div id="hud"><div id="shiftText"></div><div id="scoreText"></div><div id="timeText"></div></div>
+<div id="toast" role="status"></div>
+<div id="meter"><p><span id="swingText">Swing: gentle</span><span id="windText">Wind: calm</span></p>
+  <div id="track"><div id="fill"></div></div></div>
+<button id="mute">Sound: on</button>
+<div id="screen"><div id="card">
+  <h2 id="title">Shift 1</h2>
+  <p id="info"></p>
+  <button id="go">Start shift</button>
+</div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---------- Scene, camera, renderer ----------
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xf2a65a, 60, 160);
+
+const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 500);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// ---------- Golden evening light ----------
+scene.add(new THREE.HemisphereLight(0xffe2b8, 0x14405c, 0.75));
+const sun = new THREE.DirectionalLight(0xffb566, 1.1);
+sun.position.set(25, 22, 12);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -35, right: 35, top: 35, bottom: -35 });
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+// ---------- Helpers ----------
+const mat = (color, extra) =>
+  new THREE.MeshStandardMaterial(Object.assign({ color, roughness: 0.7 }, extra));
+
+function box(w, h, d, material, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+const crane = new THREE.Group();   // everything that drives along the dock
+scene.add(crane);
+
+// A steel beam that joins two points
+function beam(a, b, size, material, parent = crane) {
+  const start = new THREE.Vector3(...a), end = new THREE.Vector3(...b);
+  const m = box(size, size, start.distanceTo(end), material, 0, 0, 0, parent);
+  m.position.copy(start).add(end).multiplyScalar(0.5);
+  m.lookAt(end);
+}
+
+// ---------- Sea ----------
+const seaGeo = new THREE.PlaneGeometry(400, 400, 160, 160);
+seaGeo.rotateX(-Math.PI / 2);
+const sea = new THREE.Mesh(seaGeo,
+  mat(0x14405c, { roughness: 0.35, metalness: 0.3, flatShading: true }));
+sea.receiveShadow = true;
+scene.add(sea);
+
+// ---------- Concrete dock ----------
+const concrete = mat(0x9a948a, { roughness: 0.95 });
+box(60, 4.5, 80, concrete, -34, -0.75, 0);
+box(0.6, 0.15, 80, mat(0xf5b700), -4.6, 1.55, 0);           // safety line
+for (let z = -36; z <= 36; z += 6) {
+  box(0.5, 1.6, 1.4, mat(0x111c27), -3.75, 0.5, z);         // rubber bumpers
+  box(0.5, 0.6, 0.5, mat(0x111c27), -5.6, 1.8, z + 3);      // mooring posts
+}
+
+// ---------- Ship ----------
+const ship = new THREE.Group();
+ship.position.x = 3;
+scene.add(ship);
+
+function hull(height, y, color) {
+  const s = new THREE.Shape();
+  s.moveTo(-4, 11); s.lineTo(4, 11); s.lineTo(4, -8);
+  s.quadraticCurveTo(3.5, -11.5, 0, -13.5);
+  s.quadraticCurveTo(-3.5, -11.5, -4, -8);
+  const geo = new THREE.ExtrudeGeometry(s, { depth: height, bevelEnabled: false });
+  geo.rotateX(-Math.PI / 2);
+  const m = new THREE.Mesh(geo, mat(color));
+  m.position.y = y;
+  m.castShadow = m.receiveShadow = true;
+  ship.add(m);
+}
+hull(1.2, -0.6, 0x8f2f22);   // red bottom
+hull(1.6, 0.6, 0x111c27);    // dark hull
+hull(0.2, 2.2, 0x56616b);    // deck
+
+// Bridge house at the back of the ship
+const white = mat(0xfff4e0);
+box(6, 3, 3, white, 0, 3.9, -8.5, ship);
+box(7, 1.2, 2.4, white, 0, 6, -8.5, ship);
+box(6.6, 0.5, 0.1, mat(0x14405c, { emissive: 0x3a6a88 }), 0, 6.1, -7.27, ship);
+box(1.2, 2, 1.2, mat(0xc8462b), 0, 7.6, -9, ship);          // funnel
+
+// ---------- Glowing target spots ----------
+const colours = [0xff5a36, 0x2ee6d6, 0xffd21f];
+const spots = [];
+for (let row = 0; row < 4; row++) {
+  for (let col = 0; col < 3; col++) {
+    const color = colours[(row + col) % 3];
+    const x = (col - 1) * 2.4, z = -4 + row * 3.6;
+    const glow = new THREE.MeshBasicMaterial({
+      color, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending, fog: false
+    });
+    const pad = new THREE.Mesh(new THREE.PlaneGeometry(2, 3.2), glow);
+    pad.rotation.x = -Math.PI / 2;
+    pad.position.set(x, 2.43, z);
+    ship.add(pad);
+
+    const frame = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(2, 0.3, 3.2)),
+      new THREE.LineBasicMaterial({ color, fog: false }));
+    frame.position.set(x, 2.57, z);
+    ship.add(frame);
+    spots.push({ glow, type: (row + col) % 3, x: 3 + x, z, used: false });
+  }
+}
+
+// ---------- Tall crane frame ----------
+const steel = mat(0xf5b700, { roughness: 0.45, metalness: 0.35 });
+const TOP = 17;
+
+for (const z of [-5.5, 8]) {
+  for (const x of [-13, -6]) {
+    beam([x, 1.5, z], [x, TOP, z], 0.8, steel);              // legs
+    box(1.6, 0.8, 2, mat(0x111c27), x, 1.9, z, crane);              // wheel blocks
+  }
+  beam([-13, 9, z], [-6, 9, z], 0.4, steel);
+  beam([-13, 1.8, z], [-6, 9, z], 0.25, steel);
+  beam([-6, 9, z], [-13, TOP, z], 0.25, steel);
+}
+for (const x of [-13, -6]) beam([x, TOP, -5.5], [x, TOP, 8], 0.7, steel);
+
+// Long arm reaching over the ship
+for (const z of [0, 2.5]) {
+  beam([-18, TOP + 0.6, z], [11, TOP + 0.6, z], 0.5, steel);
+  beam([-18, TOP + 2, z], [11, TOP + 2, z], 0.25, steel);
+  for (let x = -18; x < 11; x += 2.9) {
+    beam([x, TOP + 0.6, z], [x + 1.45, TOP + 2, z], 0.18, steel);
+    beam([x + 1.45, TOP + 2, z], [x + 2.9, TOP + 0.6, z], 0.18, steel);
+  }
+  // Tower and support cables
+  beam([-9.5, TOP + 2, z], [-9.5, TOP + 7, 1.25], 0.45, steel);
+  beam([-9.5, TOP + 7, 1.25], [10, TOP + 2, z], 0.09, mat(0x111c27));
+  beam([-9.5, TOP + 7, 1.25], [-17.5, TOP + 2, z], 0.09, mat(0x111c27));
+}
+for (const x of [-18, -13, -6, 11]) beam([x, TOP + 0.6, 0], [x, TOP + 0.6, 2.5], 0.4, steel);
+box(3, 1.8, 3.4, mat(0x56616b), -16.5, TOP + 1.3, 1.25, crane); // counterweight
+
+// ---------- Trolley, cables and hook ----------
+const trolley = new THREE.Group();
+trolley.position.set(3, TOP, 1.25);
+crane.add(trolley);
+box(1.8, 0.6, 3.4, mat(0x56616b), 0, 0, 0, trolley);
+
+const hook = new THREE.Group();
+scene.add(hook);
+box(2, 0.35, 2.6, steel, 0, 0, 0, hook);                     // spreader
+box(0.6, 0.6, 0.6, mat(0x111c27), 0, 0.45, 0, hook);
+for (const x of [-0.85, 0.85])
+  for (const z of [-1.15, 1.15]) box(0.25, 0.4, 0.25, mat(0x111c27), x, -0.3, z, hook);
+
+const cableMat = mat(0x111c27);
+const cables = [[-0.7, -0.9], [0.7, -0.9], [-0.7, 0.9], [0.7, 0.9]].map(([x, z]) =>
+  ({ x, z, mesh: box(0.07, 0.07, 1, cableMat, 0, 0, 0) }));
+
+// ---------- Containers on the dock ----------
+const HEIGHT = 1.4;
+const containers = [];
+function addContainer(color, x, y, z) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  scene.add(g);
+  const paint = mat(color, { roughness: 0.55, metalness: 0.2 });
+  box(2, HEIGHT, 3.2, paint, 0, 0, 0, g);
+  for (let r = -1.2; r <= 1.2; r += 0.48) box(2.08, HEIGHT - 0.2, 0.12, paint, 0, 0, r, g);  // ribs
+  g.add(new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(2.02, HEIGHT, 3.22)),
+    new THREE.LineBasicMaterial({ color: 0x111c27 })));
+  containers.push(g);
+}
+const paints = [0xc8462b, 0x1f8a8a, 0xf5b700];
+function loadYard() {
+  containers.forEach(c => scene.remove(c));
+  containers.length = 0;
+  [-10.6, -8].forEach((x, col) => [-3.5, 0.5, 4.5].forEach((z, row) => {
+    const stack = col === 0 ? [(row + col) % 3, (row + 2) % 3] : [(row + col) % 3];
+    stack.forEach((type, level) => {
+      addContainer(paints[type], x, 2.2 + level * HEIGHT, z);
+      containers[containers.length - 1].userData.type = type;
+    });
+  }));
+}
+loadYard();
+
+// ---------- Shifts, score and timer ----------
+const $ = id => document.getElementById(id);
+let shift = 1, score = 0, startScore = 0, time = 0, done = 0, running = false, toastTimer;
+
+// Each shift: more containers or less time, softer landings, tighter aim, more wind
+function rules() {
+  const i = Math.min(shift, 3) - 1, extra = Math.max(0, shift - 3);
+  return {
+    goal: [3, 6, 9][i],
+    time: Math.max(150, [120, 180, 240][i] - extra * 20),
+    gentle: [1.2, 0.9, 0.65][i],
+    reach: [1, 0.85, 0.7][i],
+    wind: Math.min(1.5, [0, 0.8, 1][i] + extra * 0.15)
+  };
+}
+
+function hud() {
+  const t = Math.ceil(time);
+  $("shiftText").textContent = `Shift ${shift}: ${done}/${rules().goal}`;
+  $("scoreText").textContent = `Score ${score}`;
+  $("timeText").textContent = `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  $("timeText").style.color = t <= 20 ? "#ff7a5c" : "";
+}
+
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2600);
+}
+
+function showCard(title, info, button) {
+  $("title").textContent = title;
+  $("info").textContent = info;
+  $("go").textContent = button;
+  $("screen").hidden = false;
+}
+
+function briefing() {
+  const r = rules();
+  return `Load ${r.goal} containers onto spots of the same colour. Land gently: let the swing settle before you press Space.` +
+    (r.wind ? " It is windy today." : "") + " Move with arrows or WASD.";
+}
+
+function reset() {
+  loadYard();
+  spots.forEach(s => s.used = false);
+  load = null; state = "idle"; length = CARRY; done = 0; time = rules().time;
+  Object.assign(swing, { x: 0, z: 0, vx: 0, vz: 0 });
+  vel.x = vel.z = 0;
+  trolley.position.x = 3;
+  crane.position.z = 0;
+  $("toast").classList.remove("show");
+  hud();
+}
+
+function finish(won) {
+  running = false;
+  if (won) {
+    const bonus = Math.ceil(time) * 5;
+    score += bonus;
+    showCard("Shift complete", `Time bonus +${bonus}. Total score: ${score}.`, "Next shift");
+    sfx.fanfare();
+    confetti(3, 8, 1, 250);
+    shift++;
+    $("info").textContent += " Next: " + briefing();
+  } else {
+    showCard("Time is up", `You loaded ${done} of ${rules().goal} containers.`, "Retry shift");
+    sfx.bad();
+    score = startScore;
+  }
+  hud();
+}
+
+// Called when a container lands on the ship or dock
+function judge(c, speed) {
+  const r = rules(), p = c.position;
+  const spot = spots.find(s => !s.used && Math.abs(s.x - p.x) < r.reach && Math.abs(s.z - p.z) < r.reach * 1.5 && p.y < 3.5);
+  if (!spot) { if (p.x > -1) toast("No points: not on a free spot."), sfx.bad(); return; }
+  if (spot.type !== c.userData.type) return sfx.bad(), toast("No points: wrong colour. Move it to a matching spot.");
+  if (speed > r.gentle) return sfx.bad(), toast("Too hard a landing! Pick it up and try again.");
+
+  const miss = Math.hypot(spot.x - p.x, spot.z - p.z);
+  const bonus = Math.max(0, Math.round(50 * (1 - miss / (r.reach * 1.5))));
+  p.x = spot.x; p.z = spot.z;
+  spot.used = c.userData.locked = true;
+  score += 100 + bonus;
+  done++;
+  sfx.good();
+  confetti(p.x, p.y + 1, p.z, 90);
+  toast(`+100, accuracy bonus +${bonus}${miss < 0.3 ? ". PERFECT!" : ""}`);
+  hud();
+  if (done === r.goal) finish(true);
+}
+
+$("go").addEventListener("click", () => {
+  $("go").blur();
+  startAudio();
+  reset();
+  startScore = score;
+  for (const k in keys) keys[k] = false;
+  $("screen").hidden = true;
+  running = true;
+});
+
+// ---------- Hoist: Space picks up or sets down ----------
+const CARRY = 6, HOIST_SPEED = 7;
+let length = CARRY, state = "idle", load = null;
+const grip = new THREE.Vector3();                    // smooths the moment of grabbing
+
+// What is under the hook? Its height, and the container there (if any)
+function below(x, z) {
+  let top = x < -4 ? 1.5 : 0, item = null;           // dock or sea
+  if (x > -1 && x < 7 && z > -11 && z < 13) top = 2.4;   // ship deck
+  for (const c of containers) {
+    const p = c.position;
+    if (c !== load && Math.abs(p.x - x) < 1.6 && Math.abs(p.z - z) < 2.6 && p.y + HEIGHT / 2 > top) {
+      top = p.y + HEIGHT / 2;
+      item = c;
+    }
+  }
+  return { top, item };
+}
+
+function touch(x, z, under) {
+  const c = under.item;
+  const aligned = c && Math.abs(c.position.x - x) < 1.2 && Math.abs(c.position.z - z) < 1.8;
+  if (!load) {
+    if (aligned && !c.userData.locked) {
+      load = c;
+      grip.copy(c.position).sub(hook.position);
+      grip.y += 0.9;
+      sfx.clank();
+    }
+    return;
+  }
+  // Only set down where the container can sit safely
+  const onDock = x < -5;
+  const onShip = x > 0 && x < 6 && z > -5.4 && z < 11;
+  if (c ? !aligned : !(onDock || onShip)) return;    // unsafe: lift it back up
+  load.position.set(c ? c.position.x : x, under.top + HEIGHT / 2, c ? c.position.z : z);
+  load.rotation.set(0, 0, 0);
+  sfx.thud();
+  const placed = load;
+  load = null;
+  judge(placed, Math.hypot(swing.vx, swing.vz));
+}
+
+function hoist(dt) {
+  if (state === "idle") return;
+  const x = hook.position.x, z = hook.position.z;
+  if (state === "down") {
+    const under = below(x, z);
+    const target = TOP - under.top - (load ? HEIGHT + 0.2 : 0.2);
+    length = Math.min(length + HOIST_SPEED * dt, target);
+    if (length >= target) { touch(x, z, under); state = "up"; }
+  } else {
+    length = Math.max(length - HOIST_SPEED * dt, CARRY);
+    if (length === CARRY) state = "idle";
+  }
+}
+
+// ---------- Keyboard ----------
+const keys = {};
+addEventListener("keydown", e => {
+  if (!running) return;                              // leave keys to the menu
+  if (e.code.startsWith("Arrow") || e.code === "Space") e.preventDefault();
+  if (e.code === "Space" && !e.repeat && state === "idle") state = "down";
+  keys[e.code] = true;
+});
+addEventListener("keyup", e => keys[e.code] = false);
+addEventListener("blur", () => { for (const k in keys) keys[k] = false; });
+const pressed = (a, b) => keys[a] || keys[b] ? 1 : 0;
+
+// ---------- Movement and pendulum ----------
+const SPEED = 6, GRAVITY = 20;
+const vel = { x: 0, z: 0 };                          // crane speed
+const swing = { x: 0, z: 0, vx: 0, vz: 0 };          // hook offset from the trolley
+const pivot = new THREE.Vector3(), a = new THREE.Vector3(), b = new THREE.Vector3();
+
+function update(dt) {
+  windClock += dt;
+  gust = running ? rules().wind * Math.max(0, Math.sin(windClock * 0.6)) * (1 + 0.25 * Math.sin(windClock * 3)) : 0;
+  if (running) {
+    time = Math.max(0, time - dt);
+    hud();
+    hoist(dt);
+    if (running && time === 0) finish(false);
+  }
+  const damping = state === "idle" ? 0.6 : 1.2;      // steadier while hoisting
+  const steer = running && state === "idle" ? 1 : 0;            // no driving while hoisting
+  const input = {
+    x: pressed("ArrowRight", "KeyD") - pressed("ArrowLeft", "KeyA"),
+    z: pressed("ArrowDown", "KeyS") - pressed("ArrowUp", "KeyW")
+  };
+  const parts = { x: [trolley, -11, 10], z: [crane, -8, 8] };
+
+  for (const axis of ["x", "z"]) {
+    const [part, min, max] = parts[axis];
+    const before = vel[axis];
+    vel[axis] += (input[axis] * steer * SPEED - before) * Math.min(1, dt * 3);   // smooth start and stop
+    const next = part.position[axis] + vel[axis] * dt;
+    part.position[axis] = THREE.MathUtils.clamp(next, min, max);
+    if (next < min || next > max) vel[axis] = 0;
+
+    // Pendulum: the hook lags behind, swings, then settles
+    const v = "v" + axis;
+    swing[v] -= vel[axis] - before;
+    swing[v] += (-GRAVITY / length * swing[axis] - damping * swing[v]) * dt;
+    if (running) swing[v] += gust * (axis === "x" ? 1 : 0.35) * dt;
+    swing[axis] += swing[v] * dt;
+  }
+
+  trolley.getWorldPosition(pivot);
+  const drop = Math.sqrt(length * length - swing.x ** 2 - swing.z ** 2);
+  hook.position.set(pivot.x + swing.x, pivot.y - drop, pivot.z + swing.z);
+  hook.rotation.set(-Math.asin(swing.z / length), 0, Math.asin(swing.x / length));
+  hook.updateMatrixWorld();
+
+  if (load) {
+    grip.multiplyScalar(Math.max(0, 1 - dt * 5));
+    hook.localToWorld(load.position.set(0, -0.9, 0)).add(grip);
+    load.rotation.copy(hook.rotation);
+  }
+
+  for (const c of cables) {
+    a.set(pivot.x + c.x, pivot.y, pivot.z + c.z);
+    hook.localToWorld(b.set(c.x, 0.2, c.z));
+    c.mesh.position.copy(a).add(b).multiplyScalar(0.5);
+    c.mesh.scale.z = a.distanceTo(b);
+    c.mesh.lookAt(b);
+  }
+}
+
+time = rules().time;
+$("info").textContent = briefing();
+hud();
+
+// ---------- Sounds (made in the browser, no files) ----------
+let audio, master, motor, muted = false, gust = 0, windClock = 0;
+
+function startAudio() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  if (audio) return void audio.resume();
+  audio = new Ctx();
+  master = audio.createGain();
+  master.gain.value = muted ? 0 : 0.5;
+  master.connect(audio.destination);
+  const hum = audio.createOscillator();
+  hum.type = "sawtooth";
+  hum.frequency.value = 55;
+  motor = audio.createGain();
+  motor.gain.value = 0;
+  hum.connect(motor).connect(master);
+  hum.start();
+}
+
+function tone(from, to, length, type = "sine", volume = 0.3, delay = 0) {
+  if (!audio) return;
+  const start = audio.currentTime + delay;
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(from, start);
+  osc.frequency.exponentialRampToValueAtTime(to, start + length);
+  gain.gain.setValueAtTime(volume, start);
+  gain.gain.exponentialRampToValueAtTime(0.001, start + length);
+  osc.connect(gain).connect(master);
+  osc.start(start);
+  osc.stop(start + length);
+}
+
+const sfx = {
+  clank: () => { tone(520, 180, 0.15, "square", 0.15); tone(1300, 700, 0.1, "triangle"); },
+  thud: () => tone(130, 45, 0.3, "sine", 0.7),
+  good: () => [660, 880, 1320].forEach((f, i) => tone(f, f, 0.2, "triangle", 0.3, i * 0.09)),
+  bad: () => tone(220, 110, 0.35, "square", 0.12),
+  fanfare: () => [523, 659, 784, 1047].forEach((f, i) => tone(f, f, 0.35, "triangle", 0.3, 0.3 + i * 0.14)),
+  gull: () => [0, 0.22].forEach(d => tone(1500, 900, 0.18, "sawtooth", 0.05, d))
+};
+
+$("mute").addEventListener("click", e => {
+  muted = !muted;
+  if (master) master.gain.value = muted ? 0 : 0.5;
+  e.target.textContent = `Sound: ${muted ? "off" : "on"}`;
+  e.target.blur();
+});
+
+// ---------- Seagulls ----------
+const gullMat = new THREE.MeshBasicMaterial({ color: 0xfff4e0, side: THREE.DoubleSide });
+const gulls = [0, 1, 2, 3, 4].map(i => {
+  const bird = new THREE.Group();
+  const wings = [-1, 1].map(side => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(
+      [0, 0, -0.25, 0, 0, 0.25, side * 1.3, 0, 0.35], 3));
+    const wing = new THREE.Mesh(geo, gullMat);
+    bird.add(wing);
+    return wing;
+  });
+  scene.add(bird);
+  return { bird, wings, radius: 14 + i * 3, height: 15 + (i % 3) * 2, phase: i * 1.4 };
+});
+
+// ---------- Confetti ----------
+const pieces = [], pieceGeo = new THREE.PlaneGeometry(0.3, 0.45);
+const pieceMats = [0xff5a36, 0x2ee6d6, 0xffd21f, 0xfff4e0].map(color =>
+  new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide }));
+function confetti(x, y, z, count) {
+  if (calm) return;
+  for (let i = 0; i < count; i++) {
+    const m = new THREE.Mesh(pieceGeo, pieceMats[i % 4]);
+    m.position.set(x, y, z);
+    scene.add(m);
+    pieces.push({ m, life: 2.5, v: new THREE.Vector3((Math.random() - 0.5) * 9, 4 + Math.random() * 8, (Math.random() - 0.5) * 9) });
+  }
+}
+
+// ---------- Extras that move every frame ----------
+function extras(dt, t) {
+  gulls.forEach(g => {
+    const angle = t * 0.25 + g.phase;
+    g.bird.position.set(Math.cos(angle) * g.radius, g.height + Math.sin(t + g.phase), Math.sin(angle) * g.radius);
+    g.bird.rotation.y = -angle;
+    g.wings[0].rotation.z = -Math.sin(t * 6 + g.phase) * 0.45;
+    g.wings[1].rotation.z = -g.wings[0].rotation.z;
+  });
+  if (running && Math.random() < dt / 9) sfx.gull();
+
+  for (let i = pieces.length - 1; i >= 0; i--) {
+    const c = pieces[i];
+    c.v.y -= 12 * dt;
+    c.v.multiplyScalar(1 - dt);
+    c.m.position.addScaledVector(c.v, dt);
+    c.m.rotation.x += dt * 8;
+    c.m.rotation.y += dt * 5;
+    if ((c.life -= dt) < 0) { scene.remove(c.m); pieces.splice(i, 1); }
+  }
+
+  // Swing meter: green means safe to land
+  const speed = Math.hypot(swing.vx, swing.vz), limit = rules().gentle;
+  $("fill").style.width = Math.min(100, speed / (limit * 2) * 100) + "%";
+  $("fill").style.background = speed <= limit ? "#2ee6d6" : "#ff5a36";
+  $("swingText").textContent = speed <= limit ? "Swing: gentle" : "Swing: too fast";
+  $("windText").textContent = "Wind: " + (gust < 0.15 ? "calm" : gust < 0.8 ? "breeze →" : "gust →→");
+
+  if (motor) {
+    const busy = running && (state !== "idle" || Math.hypot(vel.x, vel.z) > 0.5);
+    motor.gain.setTargetAtTime(busy ? 0.08 : 0, audio.currentTime, 0.08);
+  }
+}
+
+// ---------- Screen size ----------
+const target = new THREE.Vector3(-2, 7, 0);
+function resize() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  const zoomOut = Math.max(1, 1.5 / camera.aspect);          // fit narrow screens
+  camera.position.set(28, 17, 43).multiplyScalar(zoomOut).add(target);
+  camera.lookAt(target);
+  scene.fog.near = 60 * zoomOut;
+  scene.fog.far = 160 * zoomOut;
+}
+addEventListener("resize", resize);
+resize();
+
+// ---------- Animation ----------
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const wave = seaGeo.attributes.position;
+
+let last = 0;
+function animate(ms) {
+  const dt = Math.min((ms - last) / 1000, 0.05);
+  update(dt);
+  extras(dt, calm ? 0 : ms / 1000);
+  last = ms;
+  const t = calm ? 0 : ms / 1000;
+  for (let i = 0; i < wave.count; i++) {
+    const x = wave.getX(i), z = wave.getZ(i);
+    wave.setY(i, Math.sin(x * 0.5 + t) * 0.15 + Math.cos(z * 0.4 + t * 1.3) * 0.15);
+  }
+  wave.needsUpdate = true;
+  spots.forEach((s, i) => s.glow.opacity = s.used ? 0.1 : 0.45 + Math.sin(t * 2.5 + i) * 0.2);
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
